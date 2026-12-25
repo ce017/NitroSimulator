@@ -3,7 +3,7 @@
  * @author ce017
  * @authorLink https://github.com/ce017
  * @description Equip any avatar decoration, profile effect, nameplate, profile frame, banner, display name style and badge (at any level, in any order) on your own profile, straight from Discord's own catalog. Client-side only: nobody else can see it.
- * @version 1.1.1
+ * @version 1.1.2
  * @source https://github.com/ce017/NitroSimulator
  * @updateUrl https://raw.githubusercontent.com/ce017/NitroSimulator/main/NitroSimulator.plugin.js
  */
@@ -330,15 +330,43 @@ module.exports = class NitroSimulator {
     }
 
     // Discord's badge directory (click a badge on your profile) shows equipped badges as owned, at the chosen level.
+    // The "+N" list and badge customizer draw each badge with its top-level icon (your real level), so an equipped
+    // level also swaps those icons; with "Keep my real badges" off, badges you didn't equip show as not owned.
     patchBadgeDirectory(BadgeDirectoryStore) {
-        const dress = (badge, userId) => {
-            if (!badge || this.readingCatalog || (userId ?? this.currentUserId) !== this.currentUserId) return badge;
+        const dressed = new WeakMap();
+        const dress = badge => {
+            const cached = dressed.get(badge);
+            if (cached?.revision === this.revision) return cached.value;
+
             const equipped = this.settings.badges.find(b => b.badgeId === badge.badge_id);
-            if (!equipped) return badge;
-            return { ...badge, owned: true, hidden: false, current_tier: equipped.tier ?? badge.current_tier };
+            let value = badge;
+            if (equipped) {
+                const tier = equipped.tier ? badge.tiers?.find(t => t.key === equipped.tier) : null;
+                value = { ...badge, owned: true, hidden: false, current_tier: tier?.key ?? badge.current_tier };
+                if (tier) {
+                    value.simple_icon_url = tier.simple_icon_url ?? badge.simple_icon_url;
+                    value.simple_icon_raster_url = tier.simple_icon_raster_url ?? badge.simple_icon_raster_url;
+                    value.complex_icon_static_url = tier.complex_icon_static_url ?? badge.complex_icon_static_url;
+                }
+            } else if (!this.settings.keepRealBadges && badge.owned) {
+                value = { ...badge, owned: false };
+            }
+            dressed.set(badge, { revision: this.revision, value });
+            return value;
         };
-        Patcher.after(BadgeDirectoryStore, "getBadges", (_, [userId], badges) => badges?.map(b => dress(b, userId)));
-        Patcher.after(BadgeDirectoryStore, "getBadgeById", (_, [, userId], badge) => dress(badge, userId));
+        const isMine = userId => !this.readingCatalog && (userId ?? this.currentUserId) === this.currentUserId;
+
+        // Same input and settings give the same array back, so Discord's store hooks don't re-render forever.
+        const lists = new WeakMap();
+        Patcher.after(BadgeDirectoryStore, "getBadges", (_, [userId], badges) => {
+            if (!badges || !isMine(userId)) return badges;
+            const cached = lists.get(badges);
+            if (cached?.revision === this.revision) return cached.value;
+            const value = badges.map(dress);
+            lists.set(badges, { revision: this.revision, value });
+            return value;
+        });
+        Patcher.after(BadgeDirectoryStore, "getBadgeById", (_, [, userId], badge) => badge && isMine(userId) ? dress(badge) : badge);
     }
 
     // Unpatched view of the badge catalog, for the picker.
@@ -401,9 +429,11 @@ function useShopItems(type) {
     const products = useStore(store, () => store?.products);
     const [loading, setLoading] = React.useState(false);
 
+    // Discord preloads a few single products, so a non-empty product list doesn't mean the shop catalog is loaded:
+    // only the categories show that.
     React.useEffect(() => {
         const fetchShopCatalog = getFetchShopCatalog();
-        if (products?.size || !fetchShopCatalog) return;
+        if (store?.categories?.size || !fetchShopCatalog) return;
         setLoading(true);
         Promise.resolve(fetchShopCatalog()).catch(err => console.error(`[${PLUGIN}]`, err)).finally(() => setLoading(false));
     }, []);
